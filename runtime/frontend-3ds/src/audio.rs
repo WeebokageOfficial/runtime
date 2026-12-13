@@ -12,7 +12,7 @@ use ruffle_core::backend::audio::{
 const SAMPLE_RATE: u32 = 22_050;
 const CHANNELS: u8 = 2;
 const RING_FRAMES: usize = 22_050; // 1.0s planar stereo ring buffer
-const CHUNK_FRAMES: usize = 512;   // ~23ms refill chunk
+const CHUNK_FRAMES: usize = 512; // ~23ms refill chunk
 const TARGET_AHEAD_FRAMES: usize = 4096; // ~185ms lead
 
 // CSND hardware channel 8 (Left) & 9 (Right)
@@ -53,14 +53,9 @@ unsafe extern "C" {
 }
 
 fn log(msg: &str) {
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/3ds/ruffle/run.log")
-        .and_then(|mut f| {
-            use std::io::Write;
-            writeln!(f, "{msg}")
-        });
+    // Never open/write/close files on the mixer thread. Real hardware crashed
+    // in newlib _write_r during the worker's startup diagnostic write.
+    crate::worker_logs::enqueue(msg);
 }
 
 static REGISTER_CALLS: AtomicU32 = AtomicU32::new(0);
@@ -324,7 +319,14 @@ fn audio_thread(proxy: ruffle_core::backend::audio::AudioMixerProxy, stop: Arc<A
         let mut last_nz: u32 = 0;
 
         while write_frame < TARGET_AHEAD_FRAMES {
-            last_nz = mix_planar_chunk(&proxy, &mut scratch, buf_l, buf_r, write_frame, CHUNK_FRAMES);
+            last_nz = mix_planar_chunk(
+                &proxy,
+                &mut scratch,
+                buf_l,
+                buf_r,
+                write_frame,
+                CHUNK_FRAMES,
+            );
             write_frame = (write_frame + CHUNK_FRAMES) % RING_FRAMES;
         }
 
@@ -367,8 +369,8 @@ fn audio_thread(proxy: ruffle_core::backend::audio::AudioMixerProxy, stop: Arc<A
         let mut saw_nz = false;
 
         while !stop.load(Ordering::Relaxed) {
-            let elapsed_frames =
-                ((start_time.elapsed().as_micros() as u64 * SAMPLE_RATE as u64) / 1_000_000) as usize;
+            let elapsed_frames = ((start_time.elapsed().as_micros() as u64 * SAMPLE_RATE as u64)
+                / 1_000_000) as usize;
             let play_frame = elapsed_frames % RING_FRAMES;
             let ahead = (write_frame + RING_FRAMES - play_frame) % RING_FRAMES;
 
@@ -377,14 +379,22 @@ fn audio_thread(proxy: ruffle_core::backend::audio::AudioMixerProxy, stop: Arc<A
             } else if ahead < TARGET_AHEAD_FRAMES {
                 let mut to_fill = TARGET_AHEAD_FRAMES - ahead;
                 while to_fill >= CHUNK_FRAMES {
-                    last_nz =
-                        mix_planar_chunk(&proxy, &mut scratch, buf_l, buf_r, write_frame, CHUNK_FRAMES);
+                    last_nz = mix_planar_chunk(
+                        &proxy,
+                        &mut scratch,
+                        buf_l,
+                        buf_r,
+                        write_frame,
+                        CHUNK_FRAMES,
+                    );
                     write_frame = (write_frame + CHUNK_FRAMES) % RING_FRAMES;
                     chunks += 1;
                     total_nz += last_nz as u64;
                     if last_nz > 0 && !saw_nz {
                         saw_nz = true;
-                        log(&format!("audio: csnd first nonzero chunk tick={tick} nz={last_nz}"));
+                        log(&format!(
+                            "audio: csnd first nonzero chunk tick={tick} nz={last_nz}"
+                        ));
                     }
                     to_fill -= CHUNK_FRAMES;
                 }
@@ -435,14 +445,10 @@ unsafe fn mix_planar_chunk(
         }
 
         let first = count.min(RING_FRAMES - start_frame);
-        let _ = ctru_sys::GSPGPU_FlushDataCache(
-            buf_l.add(start_frame) as *const _,
-            (first * 2) as u32,
-        );
-        let _ = ctru_sys::GSPGPU_FlushDataCache(
-            buf_r.add(start_frame) as *const _,
-            (first * 2) as u32,
-        );
+        let _ =
+            ctru_sys::GSPGPU_FlushDataCache(buf_l.add(start_frame) as *const _, (first * 2) as u32);
+        let _ =
+            ctru_sys::GSPGPU_FlushDataCache(buf_r.add(start_frame) as *const _, (first * 2) as u32);
         if first < count {
             let rem = count - first;
             let _ = ctru_sys::GSPGPU_FlushDataCache(buf_l as *const _, (rem * 2) as u32);

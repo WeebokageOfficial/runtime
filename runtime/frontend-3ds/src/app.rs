@@ -639,6 +639,7 @@ impl<'a> App<'a> {
         );
         self.draw_bottom_game_ui(&name, false, Mode::Movement);
         self.run_player_loop(player.lock().unwrap(), cursor, presents, &name);
+        flush_worker_logs();
     }
 
     fn draw_bottom_game_ui(&mut self, name: &str, perf: bool, mode: Mode) {
@@ -776,6 +777,7 @@ impl<'a> App<'a> {
                 return;
             }
 
+            flush_worker_logs();
             let frame_start = Instant::now();
             let elapsed_ms = frame_start.duration_since(last_frame).as_secs_f64() * 1000.0;
             last_frame = frame_start;
@@ -1252,7 +1254,8 @@ pub(crate) fn init_log_file() {
 }
 
 fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
+    let main_thread = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
         let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
             (*s).to_owned()
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -1264,6 +1267,10 @@ fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_default();
+        if std::thread::current().id() != main_thread {
+            crate::worker_logs::enqueue(&format!("WORKER PANIC: {msg} @ {loc}"));
+            return;
+        }
         rlog!("PANIC: {msg} @ {loc}");
         let _ = std::fs::write(
             "/3ds/ruffle/fatal.txt",
@@ -1271,8 +1278,30 @@ fn install_panic_hook() {
         );
     }));
 }
+// Disk logging is owned by the main thread. Audio threads only enqueue records.
+fn flush_worker_logs() {
+    use std::io::Write;
+    let (lines, dropped) = crate::worker_logs::drain();
+    if lines.is_empty() && dropped == 0 {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(LOG_FILE)
+    {
+        for line in lines {
+            let _ = writeln!(f, "{line}");
+        }
+        if dropped != 0 {
+            let _ = writeln!(f, "audio: dropped {dropped} diagnostic messages");
+        }
+    }
+}
+
 pub(crate) fn log_to_file(line: &str) {
     use std::io::Write;
+    flush_worker_logs();
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)

@@ -23,6 +23,15 @@ verified by this project. Expect bugs, slowdowns, graphical issues, or crashes.
 Please report your console model, steps to reproduce, and any logs when filing
 an issue.
 
+## Known hardware issue
+
+A real-console test now reports an ARM11 data abort after choosing **Mario
+Combat**. The dump identifies an audio-thread logging write. The source now queues
+audio diagnostics for the main thread to write, with three passing queue tests.
+This mitigation still needs cross-compilation and a hardware retest. **The files
+currently in `output/` are the original crashing build; rebuild before testing.**
+See [the crash investigation](docs/HARDWARE-CRASH.md).
+
 ## Downloads and installation
 
 - [CIA installer](output/Mario-Combat-Collection.cia)
@@ -135,4 +144,5 @@ original games; accurate compatibility may require further runtime development.
 
 Validation completed: ARM cross-compilation, SMDH/banner generation, CIA packaging,
 CIA header checks, and byte-identical verification of both embedded SWFs.
-Hardware installation and gameplay remain unverified.
+Hardware launch has been reported, followed by a crash after selecting Mario Combat.
+Successful gameplay remains unverified.

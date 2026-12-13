@@ -1,4 +1,7 @@
 #[cfg(target_os = "horizon")]
+mod worker_logs;
+
+#[cfg(target_os = "horizon")]
 mod collection;
 
 #[cfg(target_os = "horizon")]
