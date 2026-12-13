@@ -1,0 +1,1283 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::pointer_input::{Event as PointerEvent, Mode, Pointer, Sample};
+use crate::renderer::{self, FramebufferRenderer};
+use ctru::console::Console;
+use ctru::os::MemRegion;
+use ctru::prelude::*;
+use ctru::services::romfs::RomFS;
+use ruffle_core::backend::locale::DeterministicLocaleBackend;
+use ruffle_core::backend::log::LogBackend;
+use ruffle_core::events::{GamepadButton, KeyCode, MouseButton, PlayerEvent};
+use ruffle_core::tag_utils::SwfMovieData;
+use ruffle_core::{FloatDuration, PlayerBuilder, TickMode};
+use ruffle_render::backend::ViewportDimensions;
+
+const SWF_DIR: &str = "/3ds/ruffle";
+const LOG_FILE: &str = "/3ds/ruffle/run.log";
+const AUTO_FILE: &str = "/3ds/ruffle/auto";
+const DEV_FLAG: &str = "/3ds/ruffle/dev";
+const DIAG_FLAG: &str = "/3ds/ruffle/diag";
+const PAGE_SIZE: usize = 7;
+const MAX_TICK_MS: f64 = 100.0;
+const VIEW_W: f64 = 400.0;
+const VIEW_H: f64 = 240.0;
+
+/// One gamepad button can be driven by several physical keys. State is tracked
+/// per gamepad button so releasing one key does not release a button that is
+/// still held by another key (for example D-Pad up + CirclePad up).
+const BUTTON_KEYS: &[(GamepadButton, &[KeyPad])] = &[
+    (GamepadButton::South, &[KeyPad::A]),
+    (GamepadButton::East, &[KeyPad::B]),
+    (GamepadButton::North, &[KeyPad::X]),
+    (GamepadButton::West, &[KeyPad::Y]),
+    (GamepadButton::LeftTrigger, &[KeyPad::L]),
+    (GamepadButton::RightTrigger, &[KeyPad::R]),
+    (GamepadButton::Select, &[KeyPad::SELECT]),
+    (GamepadButton::Start, &[KeyPad::START]),
+    (GamepadButton::DPadUp, &[KeyPad::DPAD_UP, KeyPad::CPAD_UP]),
+    (
+        GamepadButton::DPadDown,
+        &[KeyPad::DPAD_DOWN, KeyPad::CPAD_DOWN],
+    ),
+    (
+        GamepadButton::DPadLeft,
+        &[KeyPad::DPAD_LEFT, KeyPad::CPAD_LEFT],
+    ),
+    (
+        GamepadButton::DPadRight,
+        &[KeyPad::DPAD_RIGHT, KeyPad::CPAD_RIGHT],
+    ),
+];
+
+fn menu_combo(keys: KeyPad) -> bool {
+    keys.contains(KeyPad::SELECT) && keys.contains(KeyPad::START)
+}
+
+fn pointer_click(keys: KeyPad) -> bool {
+    keys.intersects(KeyPad::A | KeyPad::R)
+}
+
+type Cursor = Arc<Mutex<Option<(f32, f32)>>>;
+
+struct InputState {
+    buttons_down: [bool; BUTTON_KEYS.len()],
+    blocked_keys: KeyPad,
+    pointer: Pointer,
+    click_watch: u8,
+    last_click: bool,
+}
+
+impl InputState {
+    fn new() -> Self {
+        Self {
+            buttons_down: [false; BUTTON_KEYS.len()],
+            blocked_keys: KeyPad::empty(),
+            pointer: Pointer::default(),
+            click_watch: 0,
+            last_click: false,
+        }
+    }
+}
+
+#[macro_export]
+macro_rules! rlog {
+    () => {{
+        $crate::app::log_to_file("");
+    }};
+    ($($arg:tt)*) => {{
+        let line = format!($($arg)*);
+        $crate::app::log_to_file(&line);
+    }};
+}
+
+/// Print to selected console and also mirror to file.
+macro_rules! uilog {
+    () => {{
+        std::println!();
+        $crate::app::log_to_file("");
+    }};
+    ($($arg:tt)*) => {{
+        let line = format!($($arg)*);
+        std::println!("{line}");
+        $crate::app::log_to_file(&line);
+    }};
+}
+
+struct FileLogBackend;
+
+impl LogBackend for FileLogBackend {
+    fn avm_trace(&self, message: &str) {
+        rlog!("[avm] {message}");
+    }
+
+    fn avm_warning(&self, message: &str) {
+        rlog!("[avm warn] {message}");
+    }
+}
+
+pub fn run() {
+    init_log_file();
+    install_panic_hook();
+    unsafe {
+        // Enable New 3DS 804MHz mode when available (no-op on Old 3DS / emulator).
+        let _ = ctru_sys::osSetSpeedupEnable(true);
+    }
+    let _romfs = RomFS::new().expect("Could not mount bundled games");
+    let apt = Apt::new().expect("failed to initialize APT");
+    let mut hid = Hid::new().expect("failed to initialize HID");
+    let gfx = Gfx::new().expect("failed to initialize GFX");
+
+    let mut app = App {
+        apt: &apt,
+        hid: &mut hid,
+        gfx: &gfx,
+        top_console: None,
+        bottom_console: None,
+        current_dir: PathBuf::from(SWF_DIR),
+        entries: Vec::new(),
+        cursor: 0,
+        dev_mode: Path::new(DEV_FLAG).exists(),
+        show_perf: false,
+        fatal: None,
+        collection_started: Instant::now(),
+    };
+
+    let _ = fs::create_dir_all(SWF_DIR);
+    app.log_boot_info();
+
+    // Diagnostic pattern: required before claiming SWF render success.
+    // In normal user mode we go straight to file select; use sdmc:/3ds/ruffle/diag
+    // or dev mode to show the pattern.
+    if Path::new(DIAG_FLAG).exists() {
+        if let Some(info) = renderer::draw_diagnostic_pattern() {
+            rlog!("diagnostic pattern drawn: {info}");
+            app.wait_for_diagnostic_ack();
+        } else {
+            rlog!("diagnostic pattern failed: no top framebuffer");
+        }
+    }
+
+    app.enter_launcher_mode();
+    app.refresh_entries();
+    app.draw_launcher();
+
+    // Auto-launch disabled: it caused accidental launches and made debugging confusing.
+    if Path::new(AUTO_FILE).exists() {
+        rlog!("auto file present but ignored (auto-launch disabled)");
+    }
+
+    // Ignore buttons held at boot/return so we never auto-select a file.
+    let mut blocked_launcher: KeyPad = {
+        app.hid.scan_input();
+        app.hid.keys_held()
+    };
+
+    let mut animation_frame = 0u32;
+    while app.apt.main_loop() {
+        if let Some(msg) = app.fatal.take() {
+            app.show_fatal(&msg);
+            app.enter_launcher_mode();
+            app.draw_launcher();
+            blocked_launcher = {
+                app.hid.scan_input();
+                app.hid.keys_held()
+            };
+            continue;
+        }
+
+        app.gfx.wait_for_vblank();
+        app.hid.scan_input();
+        let held = app.hid.keys_held();
+        blocked_launcher &= held;
+        let input = app.hid.keys_down() & !blocked_launcher;
+        animation_frame = animation_frame.wrapping_add(1);
+        if animation_frame % 3 == 0 {
+            app.draw_launcher();
+        }
+        if input.contains(KeyPad::TOUCH) {
+            let (x, y) = app.hid.touch_position();
+            if (14..306).contains(&x) {
+                if (48..91).contains(&y) {
+                    app.cursor = 0;
+                } else if (101..144).contains(&y) {
+                    app.cursor = 1;
+                }
+                app.draw_launcher();
+            }
+        }
+
+        if input.contains(KeyPad::START) {
+            break;
+        } else if input.intersects(KeyPad::DPAD_UP | KeyPad::CPAD_UP) {
+            app.move_cursor(-1);
+            app.draw_launcher();
+        } else if input.intersects(KeyPad::DPAD_DOWN | KeyPad::CPAD_DOWN) {
+            app.move_cursor(1);
+            app.draw_launcher();
+        } else if input.intersects(KeyPad::DPAD_LEFT | KeyPad::CPAD_LEFT) {
+            app.move_cursor(-1);
+            app.draw_launcher();
+        } else if input.intersects(KeyPad::DPAD_RIGHT | KeyPad::CPAD_RIGHT) {
+            app.move_cursor(1);
+            app.draw_launcher();
+        } else if input.contains(KeyPad::L) {
+            app.change_page(-1);
+            app.draw_launcher();
+        } else if input.contains(KeyPad::R) {
+            app.change_page(1);
+            app.draw_launcher();
+        } else if input.contains(KeyPad::B) {
+            // Collection has no parent directory.
+            app.draw_launcher();
+        } else if input.contains(KeyPad::X) {
+            app.refresh_entries();
+            app.draw_launcher();
+        } else if input.contains(KeyPad::Y) {
+            app.dev_mode = !app.dev_mode || Path::new(DEV_FLAG).exists();
+            app.show_perf = app.dev_mode && !app.show_perf;
+            app.draw_launcher();
+        } else if input.contains(KeyPad::A) {
+            if let Some(entry) = app.selected_entry().cloned() {
+                match entry.kind {
+                    EntryKind::Dir => {
+                        app.current_dir = entry.path;
+                        app.cursor = 0;
+                        app.refresh_entries();
+                        app.draw_launcher();
+                    }
+                    EntryKind::Swf => {
+                        let path = entry.path.clone();
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            app.run_swf(&path);
+                        }));
+                        if let Err(payload) = result {
+                            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                                (*s).to_owned()
+                            } else if let Some(s) = payload.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "panic while running SWF".to_owned()
+                            };
+                            rlog!("SWF panic: {msg}");
+                            app.fatal = Some(format!("SWF crashed: {msg}"));
+                        }
+                        if let Some(msg) = app.fatal.take() {
+                            app.show_fatal(&msg);
+                        }
+                        // Re-seed held keys after returning to launcher.
+                        app.hid.scan_input();
+                        blocked_launcher = app.hid.keys_held();
+                        app.enter_launcher_mode();
+                        app.draw_launcher();
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct App<'a> {
+    apt: &'a Apt,
+    hid: &'a mut Hid,
+    gfx: &'a Gfx,
+    top_console: Option<Console<'a>>,
+    bottom_console: Option<Console<'a>>,
+    current_dir: PathBuf,
+    entries: Vec<FileEntry>,
+    cursor: usize,
+    dev_mode: bool,
+    show_perf: bool,
+    fatal: Option<String>,
+    collection_started: Instant,
+}
+
+#[derive(Clone)]
+struct FileEntry {
+    path: PathBuf,
+    name: String,
+    kind: EntryKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Dir,
+    Swf,
+}
+
+impl<'a> App<'a> {
+    fn log_boot_info(&self) {
+        rlog!("boot: ruffle_3ds starting");
+        rlog!(
+            "boot: dev_mode={} diag_flag={} auto_present={}",
+            self.dev_mode,
+            Path::new(DIAG_FLAG).exists(),
+            Path::new(AUTO_FILE).exists()
+        );
+    }
+
+    fn wait_for_diagnostic_ack(&mut self) {
+        // Simple bottom screen prompt; top already has diagnostic pattern.
+        unsafe {
+            ctru_sys::gfxSetScreenFormat(ctru_sys::GFX_BOTTOM, ctru_sys::GSP_BGR8_OES);
+            ctru_sys::gfxSetDoubleBuffering(ctru_sys::GFX_BOTTOM, false);
+            ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+        }
+        if let Some(bottom) = renderer::bottom_framebuffer() {
+            unsafe {
+                let buf = bottom.as_mut_slice();
+                let mut fb = crate::ui_text::FbTarget {
+                    buf,
+                    width: bottom.width,
+                    height: bottom.height,
+                    stride: bottom.stride_bytes,
+                    bpp: bottom.bpp,
+                    format: bottom.format,
+                };
+                fb.clear(12, 16, 24);
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    8.0,
+                    14.0,
+                    "Framebuffer diagnostic",
+                    (235, 235, 235),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    34.0,
+                    11.0,
+                    "TL red, TR green, BL blue, BR white",
+                    (190, 190, 190),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    50.0,
+                    11.0,
+                    "Corners + asymmetric arrow",
+                    (190, 190, 190),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    74.0,
+                    12.0,
+                    "A: continue to launcher",
+                    (180, 240, 180),
+                );
+                crate::ui_text::draw_text(&mut fb, 8.0, 90.0, 12.0, "START: exit", (240, 180, 180));
+                let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
+                ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+            }
+        }
+        loop {
+            if !self.apt.main_loop() {
+                return;
+            }
+            self.gfx.wait_for_vblank();
+            self.hid.scan_input();
+            let keys = self.hid.keys_down();
+            if keys.contains(KeyPad::A) {
+                return;
+            }
+            if keys.contains(KeyPad::START) {
+                std::process::exit(0);
+            }
+        }
+    }
+
+    fn ensure_top_console(&mut self) {
+        // Legacy console mode only used for fatal/simple text if needed.
+        if self.top_console.is_none() {
+            renderer::configure_top_for_console();
+            self.top_console = Some(Console::new(self.gfx.top_screen.borrow_mut()));
+        }
+    }
+
+    fn ensure_bottom_console(&mut self) {
+        if self.bottom_console.is_none() {
+            self.bottom_console = Some(Console::new(self.gfx.bottom_screen.borrow_mut()));
+        }
+    }
+
+    fn enter_launcher_mode(&mut self) {
+        // Launcher uses font-backed software rendering for Unicode filenames.
+        self.top_console = None;
+        self.bottom_console = None;
+    }
+
+    fn enter_game_mode(&mut self) {
+        // Drop consoles so they cannot reset top framebuffer format mid-game.
+        self.top_console = None;
+        self.bottom_console = None;
+        let fb = renderer::configure_top_for_software();
+        if let Some(fb) = fb {
+            rlog!(
+                "game mode fb: {}x{} bpp={} stride={} fmt={:?}",
+                fb.width,
+                fb.height,
+                fb.bpp,
+                fb.stride_bytes,
+                fb.format
+            );
+        } else {
+            rlog!("game mode: failed to acquire top framebuffer");
+        }
+        unsafe {
+            ctru_sys::gfxSetScreenFormat(ctru_sys::GFX_BOTTOM, ctru_sys::GSP_BGR8_OES);
+            ctru_sys::gfxSetDoubleBuffering(ctru_sys::GFX_BOTTOM, false);
+            ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+        }
+    }
+
+    fn refresh_entries(&mut self) {
+        self.entries = crate::collection::GAMES
+            .iter()
+            .map(|(name, path)| FileEntry {
+                name: (*name).to_owned(),
+                path: PathBuf::from(path),
+                kind: EntryKind::Swf,
+            })
+            .collect();
+        self.cursor = self.cursor.min(1);
+    }
+
+    fn page_count(&self) -> usize {
+        self.entries.len().div_ceil(PAGE_SIZE).max(1)
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let next = self.cursor as isize + delta;
+        self.cursor = next.clamp(0, self.entries.len() as isize - 1) as usize;
+    }
+
+    fn change_page(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let page = self.cursor / PAGE_SIZE;
+        let next = (page as isize + delta).clamp(0, self.page_count() as isize - 1) as usize;
+        self.cursor = (next * PAGE_SIZE).min(self.entries.len() - 1);
+    }
+
+    fn selected_entry(&self) -> Option<&FileEntry> {
+        self.entries.get(self.cursor)
+    }
+
+    fn go_up(&mut self) {
+        let root = Path::new(SWF_DIR);
+        if self.current_dir == root {
+            return;
+        }
+        if let Some(parent) = self.current_dir.parent() {
+            if parent.starts_with(root) {
+                self.current_dir = parent.to_path_buf();
+                self.cursor = 0;
+                self.refresh_entries();
+            }
+        }
+    }
+
+    fn draw_launcher(&mut self) {
+        self.draw_collection(false);
+    }
+
+    fn draw_collection(&mut self, loading: bool) {
+        self.top_console = None;
+        self.bottom_console = None;
+        let seconds = self.collection_started.elapsed().as_secs_f32();
+        let selected = self.cursor;
+        let top = renderer::configure_top_for_software();
+        unsafe {
+            ctru_sys::gfxSetScreenFormat(ctru_sys::GFX_BOTTOM, ctru_sys::GSP_BGR8_OES);
+            ctru_sys::gfxSetDoubleBuffering(ctru_sys::GFX_BOTTOM, false);
+        }
+        for (frame, is_top) in [(top, true), (renderer::bottom_framebuffer(), false)] {
+            if let Some(frame) = frame {
+                unsafe {
+                    let buf = frame.as_mut_slice();
+                    let mut fb = crate::ui_text::FbTarget {
+                        buf,
+                        width: frame.width,
+                        height: frame.height,
+                        stride: frame.stride_bytes,
+                        bpp: frame.bpp,
+                        format: frame.format,
+                    };
+                    if is_top {
+                        crate::collection::top(&mut fb, selected, seconds, loading);
+                    } else {
+                        crate::collection::bottom(&mut fb, selected);
+                    }
+                    let _ =
+                        ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
+                    ctru_sys::gfxScreenSwapBuffers(
+                        if is_top {
+                            ctru_sys::GFX_TOP
+                        } else {
+                            ctru_sys::GFX_BOTTOM
+                        },
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_details(&mut self) {
+        // details are drawn in draw_launcher
+    }
+
+    fn describe_swf(&self, path: &Path) -> String {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => return format!("Could not read header: {error}"),
+        };
+        let buf = match swf::read::decompress_swf(&bytes[..]) {
+            Ok(buf) => buf,
+            Err(error) => return format!("Could not parse header: {error}"),
+        };
+        let header = buf.header;
+        let width = header.stage_size().width().to_pixels();
+        let height = header.stage_size().height().to_pixels();
+        let script = if header.is_action_script_3() {
+            "AS3"
+        } else {
+            "AS1/2"
+        };
+        format!(
+            "SWF {} | {:.0}x{:.0} | {:.1} fps | {} frame(s) | {}",
+            header.version(),
+            width,
+            height,
+            header.frame_rate().to_f64(),
+            header.num_frames(),
+            script
+        )
+    }
+
+    fn run_swf(&mut self, path: &Path) {
+        // Give visible feedback before SWF decompression and player construction.
+        for _ in 0..18 {
+            if !self.apt.main_loop() {
+                return;
+            }
+            self.gfx.wait_for_vblank();
+            self.draw_collection(true);
+        }
+        self.enter_game_mode();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        rlog!("Loading {name}...");
+
+        let swf = match fs::read(path) {
+            Ok(swf) => swf,
+            Err(error) => {
+                let msg = format!("Could not read {name}: {error}");
+                rlog!("{msg}");
+                self.fatal = Some(msg);
+                return;
+            }
+        };
+
+        let url = format!("file://{}", path.display().to_string().replace('\\', "/"));
+        let movie = match SwfMovieData::from_data(&swf, url, None, None) {
+            Ok(movie) => movie,
+            Err(error) => {
+                let msg = format!("Could not parse {name}: {error}");
+                rlog!("{msg}");
+                self.fatal = Some(msg);
+                return;
+            }
+        };
+
+        let cursor: Cursor = Arc::new(Mutex::new(None));
+        let presents = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut builder = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_log(FileLogBackend)
+            .with_locale(DeterministicLocaleBackend::default())
+            .with_renderer(FramebufferRenderer::new(
+                ViewportDimensions {
+                    width: VIEW_W as u32,
+                    height: VIEW_H as u32,
+                    scale_factor: 1.0,
+                },
+                Arc::clone(&cursor),
+                Arc::clone(&presents),
+            ))
+            .with_viewport_dimensions(VIEW_W as u32, VIEW_H as u32, 1.0)
+            .with_gamepad_button_mapping(gamepad_mapping(name.contains("deluxe")))
+            .with_tick_mode(TickMode::ConstantRate)
+            .with_autoplay(true);
+        match crate::audio::NdspAudioBackend::new() {
+            Ok(audio) => {
+                rlog!("audio: ndsp backend attached");
+                builder = builder.with_audio(audio);
+            }
+            Err(rc) => {
+                rlog!("audio: ndsp unavailable (rc=0x{rc:08x}), running silent");
+            }
+        }
+        let player = builder.build();
+
+        rlog!(
+            "Parsed {} bytes; entering adaptive GPU/software rendering loop.",
+            swf.len()
+        );
+        self.draw_bottom_game_ui(&name, false, Mode::Movement);
+        self.run_player_loop(player.lock().unwrap(), cursor, presents, &name);
+    }
+
+    fn draw_bottom_game_ui(&mut self, name: &str, perf: bool, mode: Mode) {
+        unsafe {
+            ctru_sys::gfxSetScreenFormat(ctru_sys::GFX_BOTTOM, ctru_sys::GSP_BGR8_OES);
+            ctru_sys::gfxSetDoubleBuffering(ctru_sys::GFX_BOTTOM, false);
+            ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+        }
+        if let Some(bottom) = renderer::bottom_framebuffer() {
+            unsafe {
+                let buf = bottom.as_mut_slice();
+                let mut fb = crate::ui_text::FbTarget {
+                    buf,
+                    width: bottom.width,
+                    height: bottom.height,
+                    stride: bottom.stride_bytes,
+                    bpp: bottom.bpp,
+                    format: bottom.format,
+                };
+                fb.clear(12, 16, 24);
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    8.0,
+                    16.0,
+                    "Mario Combat Collection",
+                    (235, 235, 235),
+                );
+                crate::ui_text::draw_text_ellipsis(
+                    &mut fb,
+                    8.0,
+                    32.0,
+                    13.0,
+                    name,
+                    (200, 220, 255),
+                    304.0,
+                );
+                fb.fill_rect(8, 54, 304, 1, 60, 80, 100);
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    66.0,
+                    12.0,
+                    if mode == Mode::Cursor {
+                        "CURSOR: Circle Pad aims"
+                    } else {
+                        "MOVEMENT: Circle Pad moves"
+                    },
+                    (190, 190, 190),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    84.0,
+                    12.0,
+                    "A: Space   START: Enter",
+                    (190, 190, 190),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    102.0,
+                    13.0,
+                    if name.contains("deluxe") {
+                        "B: jump   Y / X: attacks"
+                    } else {
+                        "B / Up: jump   Y: attack"
+                    },
+                    (235, 220, 120),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    122.0,
+                    13.0,
+                    "Touch + R: menu click; SELECT: move",
+                    (190, 190, 190),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    142.0,
+                    12.0,
+                    "SELECT+START: game selector",
+                    (190, 190, 190),
+                );
+                if self.dev_mode {
+                    let status = if perf {
+                        "Dev: perf overlay on (file log)"
+                    } else {
+                        "Dev: perf overlay off (file log)"
+                    };
+                    crate::ui_text::draw_text(&mut fb, 8.0, 166.0, 11.0, status, (150, 170, 150));
+                }
+                let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
+                ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+            }
+        }
+        rlog!(
+            "game ui drawn for {name}, perf={perf}, dev={}",
+            self.dev_mode
+        );
+    }
+
+    fn run_player_loop(
+        &mut self,
+        mut player: std::sync::MutexGuard<'_, ruffle_core::Player>,
+        cursor: Cursor,
+        presents: Arc<std::sync::atomic::AtomicU32>,
+        name: &str,
+    ) {
+        let started = Instant::now();
+        let mut last_frame = started;
+        let mut window_start = started;
+        let mut metrics = FrameMetrics::default();
+        let mut input = InputState::new();
+        let mut capture_done = !Path::new("/3ds/ruffle/capture").exists();
+
+        #[cfg(feature = "pointer-test")]
+        let mut test_capture = [false; 3];
+
+        self.hid.scan_input();
+        let held_at_launch = self.hid.keys_held();
+        let mut menu_was_held = menu_combo(held_at_launch);
+        // Seed input state so buttons held during launcher A press don't leak into game.
+        seed_input_state(&mut input, held_at_launch);
+        player.handle_event(PlayerEvent::FocusGained);
+        rlog!("input: held-at-launch keys seeded without synthetic press events");
+        let mut logged_first_tick = false;
+        let mut logged_first_render = false;
+
+        loop {
+            if !self.apt.main_loop() {
+                release_input(&mut player, &mut input, &cursor);
+                return;
+            }
+
+            let frame_start = Instant::now();
+            let elapsed_ms = frame_start.duration_since(last_frame).as_secs_f64() * 1000.0;
+            last_frame = frame_start;
+            let dt_ms = elapsed_ms.min(MAX_TICK_MS);
+
+            self.hid.scan_input();
+            let held = self.hid.keys_held();
+            let down = self.hid.keys_down();
+            if down.contains(KeyPad::Y) && self.dev_mode {
+                self.show_perf = !self.show_perf;
+                self.draw_bottom_game_ui(name, self.show_perf, input.pointer.mode);
+            }
+
+            let menu_held = menu_combo(held);
+            if menu_held && !menu_was_held {
+                release_input(&mut player, &mut input, &cursor);
+                return;
+            }
+            menu_was_held = menu_held;
+            let (sx, sy) = self.hid.circlepad_position();
+            let click_held = pointer_click(held);
+            let sample = Sample {
+                touch: held
+                    .contains(KeyPad::TOUCH)
+                    .then(|| self.hid.touch_position()),
+                stick: (f64::from(sx) / 156.0, -f64::from(sy) / 156.0),
+                click: click_held,
+                click_down: click_held && !input.last_click,
+                click_up: !click_held && input.last_click,
+                movement: down.contains(KeyPad::SELECT),
+            };
+            #[cfg(feature = "pointer-test")]
+            let sample = {
+                let t = started.elapsed().as_secs_f64();
+                let click = (17.2..17.5).contains(&t) || (22.5..22.8).contains(&t);
+                let click_down = (17.2..17.25).contains(&t) || (22.5..22.55).contains(&t);
+                let click_up = (17.45..17.5).contains(&t) || (22.75..22.8).contains(&t);
+                Sample {
+                    touch: if (16.5..16.7).contains(&t) {
+                        Some((252, 195))
+                    } else if (22.0..22.2).contains(&t) {
+                        Some((88, 202))
+                    } else {
+                        None
+                    },
+                    click,
+                    click_down,
+                    click_up,
+                    ..Default::default()
+                }
+            };
+            let update = input.pointer.update(sample, elapsed_ms / 1000.0);
+            input.last_click = click_held;
+            if update.mode_changed {
+                release_gamepad(&mut player, &mut input);
+                input.blocked_keys |= held;
+                self.draw_bottom_game_ui(name, self.show_perf, input.pointer.mode);
+            }
+            let pointer_dirty = update.dirty;
+            for event in update.events.into_iter().flatten() {
+                if matches!(event, PointerEvent::Down(..) | PointerEvent::Up(..)) {
+                    input.click_watch = 4;
+                }
+                send_pointer_event(&mut player, event);
+            }
+            if let Ok(mut visible) = cursor.lock() {
+                *visible = update.visible;
+            }
+            sends_gamepad_state(&mut player, &mut input, held);
+            let watch = self.dev_mode && input.click_watch > 0;
+            if watch {
+                rlog!("click-watch: tick begin frame={:?}", player.current_frame());
+            }
+            if !logged_first_tick {
+                rlog!(
+                    "loop: first tick begin frame={:?} dt_ms={:.2}",
+                    player.current_frame(),
+                    dt_ms
+                );
+            }
+            let tick_start = Instant::now();
+            player.tick(FloatDuration::from_millis(dt_ms));
+            metrics.tick_ms += tick_start.elapsed().as_secs_f64() * 1000.0;
+            metrics.ticks += 1;
+            if !logged_first_tick {
+                rlog!("loop: first tick end frame={:?}", player.current_frame());
+                logged_first_tick = true;
+            }
+            metrics.simulated_ms += dt_ms;
+
+            if watch {
+                rlog!("click-watch: tick end frame={:?}", player.current_frame());
+            }
+            let render_start = Instant::now();
+            if player.needs_render() || pointer_dirty {
+                if watch {
+                    rlog!("click-watch: render begin");
+                }
+                if !logged_first_render {
+                    rlog!(
+                        "loop: first render begin frame={:?}",
+                        player.current_frame()
+                    );
+                }
+                player.render();
+                if !logged_first_render {
+                    rlog!("loop: first render end frame={:?}", player.current_frame());
+                    logged_first_render = true;
+                }
+                metrics.renders += 1;
+                if watch {
+                    rlog!("click-watch: render end");
+                }
+            }
+            input.click_watch = input.click_watch.saturating_sub(1);
+            metrics.render_ms += render_start.elapsed().as_secs_f64() * 1000.0;
+
+            #[cfg(feature = "pointer-test")]
+            for (index, second) in [17.0, 20.0, 25.0].into_iter().enumerate() {
+                if !test_capture[index] && started.elapsed().as_secs_f64() >= second {
+                    let path = if index == 0 {
+                        "/3ds/ruffle/pointer-before.ppm"
+                    } else if index == 1 {
+                        "/3ds/ruffle/pointer-after.ppm"
+                    } else {
+                        "/3ds/ruffle/pointer-ingredient.ppm"
+                    };
+                    let _ = renderer::capture_ppm(ctru_sys::GFX_TOP, path);
+                    rlog!(
+                        "pointer-test: captured {} frame={:?}",
+                        path,
+                        player.current_frame()
+                    );
+                    test_capture[index] = true;
+                }
+            }
+
+            if !capture_done && started.elapsed() >= Duration::from_secs(2) {
+                let _ = renderer::capture_ppm(ctru_sys::GFX_TOP, "/3ds/ruffle/game-top.ppm");
+                let _ = renderer::capture_ppm(ctru_sys::GFX_BOTTOM, "/3ds/ruffle/game-bottom.ppm");
+                capture_done = true;
+            }
+
+            let wait_start = Instant::now();
+            self.gfx.wait_for_vblank();
+            metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
+            metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
+
+            let now = Instant::now();
+            if now.duration_since(window_start) >= Duration::from_secs(5) {
+                let seconds = now.duration_since(window_start).as_secs_f64().max(0.001);
+                let displays = presents.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let frame_ms_target = 1000.0 / player.frame_rate().max(0.001);
+                let target_fps: f64 = (1000.0 / frame_ms_target).clamp(0.1, 120.0);
+                rlog!(
+                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | elapsed {:.1}s | mem {}",
+                    seconds,
+                    target_fps,
+                    frame_ms_target,
+                    metrics.ticks as f64 / seconds,
+                    metrics.renders as f64 / seconds,
+                    displays as f64 / seconds,
+                    metrics.tick_ms / metrics.ticks.max(1) as f64,
+                    metrics.render_ms / metrics.renders.max(1) as f64,
+                    metrics.wait_ms / metrics.ticks.max(1) as f64,
+                    metrics.simulated_ms / metrics.real_ms.max(1.0),
+                    now.duration_since(started).as_secs_f64(),
+                    memory_status(),
+                );
+                window_start = now;
+                metrics = FrameMetrics::default();
+            }
+        }
+    }
+
+    fn show_fatal(&mut self, message: &str) {
+        rlog!("FATAL: {message}");
+        self.top_console = None;
+        self.bottom_console = None;
+        let top = renderer::configure_top_for_software();
+        unsafe {
+            ctru_sys::gfxSetScreenFormat(ctru_sys::GFX_BOTTOM, ctru_sys::GSP_BGR8_OES);
+            ctru_sys::gfxSetDoubleBuffering(ctru_sys::GFX_BOTTOM, false);
+            ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+        }
+        if let Some(top) = top {
+            unsafe {
+                let buf = top.as_mut_slice();
+                let mut fb = crate::ui_text::FbTarget {
+                    buf,
+                    width: top.width,
+                    height: top.height,
+                    stride: top.stride_bytes,
+                    bpp: top.bpp,
+                    format: top.format,
+                };
+                fb.clear(40, 12, 12);
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    10.0,
+                    10.0,
+                    18.0,
+                    "Ruffle 3DS - error",
+                    (255, 220, 220),
+                );
+                let mut y = 44.0f32;
+                for line in wrap_text(message, 44) {
+                    crate::ui_text::draw_text(&mut fb, 10.0, y, 11.0, &line, (255, 235, 235));
+                    y += 14.0;
+                    if y > 200.0 {
+                        break;
+                    }
+                }
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    10.0,
+                    224.0,
+                    10.0,
+                    &format!("See sdmc:{LOG_FILE}"),
+                    (255, 210, 210),
+                );
+                let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
+                ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_TOP, false);
+            }
+        }
+        if let Some(bottom) = renderer::bottom_framebuffer() {
+            unsafe {
+                let buf = bottom.as_mut_slice();
+                let mut fb = crate::ui_text::FbTarget {
+                    buf,
+                    width: bottom.width,
+                    height: bottom.height,
+                    stride: bottom.stride_bytes,
+                    bpp: bottom.bpp,
+                    format: bottom.format,
+                };
+                fb.clear(20, 16, 16);
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    10.0,
+                    20.0,
+                    13.0,
+                    "A/B/START: return to file list",
+                    (240, 240, 240),
+                );
+                let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
+                ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
+            }
+        }
+        loop {
+            if !self.apt.main_loop() {
+                return;
+            }
+            self.gfx.wait_for_vblank();
+            self.hid.scan_input();
+            let keys = self.hid.keys_down();
+            if keys.intersects(KeyPad::A | KeyPad::B | KeyPad::START) {
+                return;
+            }
+        }
+    }
+
+    fn resolve_auto_target(&self, target: &str) -> Option<PathBuf> {
+        let t = target.trim();
+        let p = Path::new(t);
+        if p.is_absolute() && p.exists() {
+            return Some(p.to_path_buf());
+        }
+        let candidate = PathBuf::from(SWF_DIR).join(t);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        let target_name = Path::new(t).file_name()?.to_string_lossy().to_string();
+        let mut stack = vec![PathBuf::from(SWF_DIR)];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_dir() {
+                    stack.push(path);
+                } else if path.file_name().unwrap_or_default().to_string_lossy() == target_name {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn display_name(name: &str, max: usize) -> String {
+    let count = name.chars().count();
+    if count <= max {
+        name.to_string()
+    } else {
+        let mut out: String = name.chars().take(max.saturating_sub(1)).collect();
+        out.push('~');
+        out
+    }
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if cur.is_empty() {
+            cur.push_str(word);
+        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(cur);
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn gamepad_mapping(deluxe: bool) -> HashMap<GamepadButton, KeyCode> {
+    HashMap::from([
+        (GamepadButton::South, KeyCode::SPACE),
+        (
+            GamepadButton::East,
+            if deluxe { KeyCode::A } else { KeyCode::UP },
+        ),
+        (GamepadButton::North, KeyCode::D),
+        (
+            GamepadButton::West,
+            if deluxe { KeyCode::S } else { KeyCode::A },
+        ),
+        (GamepadButton::LeftTrigger, KeyCode::SHIFT),
+        (GamepadButton::RightTrigger, KeyCode::CONTROL),
+        (GamepadButton::Start, KeyCode::ENTER),
+        (GamepadButton::Select, KeyCode::ESCAPE),
+        (GamepadButton::DPadUp, KeyCode::UP),
+        (GamepadButton::DPadDown, KeyCode::DOWN),
+        (GamepadButton::DPadLeft, KeyCode::LEFT),
+        (GamepadButton::DPadRight, KeyCode::RIGHT),
+    ])
+}
+
+#[derive(Default)]
+struct FrameMetrics {
+    ticks: u32,
+    renders: u32,
+    simulated_ms: f64,
+    tick_ms: f64,
+    render_ms: f64,
+    wait_ms: f64,
+    real_ms: f64,
+}
+
+fn memory_status() -> String {
+    let size = MemRegion::Application.size();
+    let free = MemRegion::Application.free();
+    if size == 0 || free == 0 || free > size {
+        "unavailable".to_owned()
+    } else {
+        format!(
+            "region unallocated {} KiB / {} KiB total",
+            free / 1024,
+            size / 1024
+        )
+    }
+}
+
+fn seed_input_state(input: &mut InputState, held: KeyPad) {
+    input.blocked_keys = held;
+    input
+        .pointer
+        .seed(pointer_click(held), held.contains(KeyPad::TOUCH));
+}
+
+fn release_gamepad(player: &mut ruffle_core::Player, input: &mut InputState) {
+    for (index, (button, _)) in BUTTON_KEYS.iter().enumerate() {
+        if input.buttons_down[index] {
+            player.handle_event(PlayerEvent::GamepadButtonUp { button: *button });
+        }
+    }
+    input.buttons_down.fill(false);
+}
+
+fn sends_gamepad_state(player: &mut ruffle_core::Player, input: &mut InputState, held: KeyPad) {
+    input.blocked_keys &= held;
+    let mut effective = held & !input.blocked_keys & !KeyPad::SELECT;
+    if input.pointer.mode == Mode::Cursor {
+        effective &= !(KeyPad::CPAD_UP
+            | KeyPad::CPAD_DOWN
+            | KeyPad::CPAD_LEFT
+            | KeyPad::CPAD_RIGHT
+            | KeyPad::A
+            | KeyPad::L
+            | KeyPad::R);
+    }
+    for (index, (button, keys)) in BUTTON_KEYS.iter().enumerate() {
+        let is_down = keys.iter().any(|key| effective.contains(*key));
+        let was_down = input.buttons_down[index];
+        if is_down && !was_down {
+            player.handle_event(PlayerEvent::GamepadButtonDown { button: *button });
+        } else if !is_down && was_down {
+            player.handle_event(PlayerEvent::GamepadButtonUp { button: *button });
+        }
+        input.buttons_down[index] = is_down;
+    }
+}
+
+fn send_pointer_event(player: &mut ruffle_core::Player, event: PointerEvent) {
+    let click = matches!(event, PointerEvent::Down(..) | PointerEvent::Up(..));
+    #[cfg(feature = "pointer-test")]
+    rlog!(
+        "pointer-test: event begin {:?} frame={:?}",
+        event,
+        player.current_frame()
+    );
+    if click {
+        rlog!(
+            "pointer: {:?} begin frame={:?}",
+            event,
+            player.current_frame()
+        );
+    }
+    let event = match event {
+        PointerEvent::Move(x, y) => PlayerEvent::MouseMove { x, y },
+        PointerEvent::Down(x, y) => PlayerEvent::MouseDown {
+            x,
+            y,
+            button: MouseButton::Left,
+            index: None,
+        },
+        PointerEvent::Up(x, y) => PlayerEvent::MouseUp {
+            x,
+            y,
+            button: MouseButton::Left,
+        },
+        PointerEvent::Leave => PlayerEvent::MouseLeave,
+    };
+    player.handle_event(event);
+    if click {
+        rlog!("pointer: event end frame={:?}", player.current_frame());
+    }
+    #[cfg(feature = "pointer-test")]
+    rlog!("pointer-test: event end");
+}
+
+fn release_input(player: &mut ruffle_core::Player, input: &mut InputState, cursor: &Cursor) {
+    release_gamepad(player, input);
+    let update = input.pointer.update(
+        Sample {
+            movement: true,
+            ..Default::default()
+        },
+        0.0,
+    );
+    for event in update.events.into_iter().flatten() {
+        send_pointer_event(player, event);
+    }
+    player.handle_event(PlayerEvent::FocusLost);
+    if let Ok(mut guard) = cursor.lock() {
+        *guard = None;
+    }
+}
+
+pub(crate) fn init_log_file() {
+    let _ = fs::create_dir_all(SWF_DIR);
+    let _ = fs::write(LOG_FILE, b"ruffle_3ds log start\n");
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "panic".to_owned()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        rlog!("PANIC: {msg} @ {loc}");
+        let _ = std::fs::write(
+            "/3ds/ruffle/fatal.txt",
+            format!("{msg}\n{loc}\n").as_bytes(),
+        );
+    }));
+}
+pub(crate) fn log_to_file(line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(LOG_FILE)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}

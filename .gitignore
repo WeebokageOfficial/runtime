@@ -1,0 +1,12 @@
+# Local downloads and archived upstream Git metadata
+/.tools/
+# Compiler output (the packaged output/ files are intentionally included)
+/runtime/target/
+**/__pycache__/
+*.pyc
+*.building.cia
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.DS_Store
